@@ -1,0 +1,16 @@
+# Your data and credentials: never commit these
+*.xlsx
+*.csv
+*.json
+*.env
+.env
+.discogs_tokens.json
+discogs_details_cache.json
+discogs_release_cache.json
+getsongbpm_cache.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
