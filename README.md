@@ -43,6 +43,21 @@ The first run opens the Discogs authorization page; paste the verifier code back
 
 Lookups are cached in local JSON files, so interrupted runs resume where they stopped (Ctrl-C during BPM lookups saves progress and still writes the workbook). Discogs allows about 60 requests a minute and GetSongBPM 3,000 an hour, so large collections take a while.
 
+## Shelf plan
+
+`shelf_plan.py` reads the `Collection` tab of `discogs_collection.xlsx` (no API calls) and plans the shelves by genre section, A to Z inside each:
+
+```
+python shelf_plan.py                       # writes discogs_shelf_plan.xlsx
+python shelf_plan.py --articles the,a,an   # also file "A Perfect Circle" under P
+```
+
+- `Shelf Plan` tab: every record in shelf order, with section, position and the divider letter.
+- `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80).
+- `Review` tab: artists whose records point to more than one section.
+
+Each artist stays in one section (the one most of their records point to). To move one, add it to `shelf_overrides.csv` (`artist,section`). Edit `SECTIONS` at the top of the script to change the sections or their order.
+
 ## Notes
 
 - `bpm` is only filled for confident title/artist matches; weaker hits go to `candidate_bpm (review)`. Use `bpm_half` / `bpm_double` to catch half-time and double-time errors when filtering.
