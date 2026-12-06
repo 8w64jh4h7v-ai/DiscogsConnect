@@ -9,11 +9,15 @@ Usage:
     python shelf_plan.py                                  # reads discogs_collection.xlsx
     python shelf_plan.py --in my.xlsx --out my_plan.xlsx
     python shelf_plan.py --per-cube 80                    # LPs per shelf cube, for the size estimate
-    python shelf_plan.py --no-split-7                     # keep 7" singles with the LPs
+    python shelf_plan.py --no-split-7 --no-split-cd       # keep 7"s and CDs with the LPs
 
-7" records get their own area after all the LP sections, grouped by the same genres
-('7" Hardcore & Punk', ...), A to Z inside each. A record counts as 7" only when it has
-no LP, 12" or 10" disc: an LP with a bonus 7" stays with the LPs.
+The shelves run in three areas: LPs first, then 7" singles, then CDs. The 7" and CD
+areas use the same genre sections ('7" Hardcore & Punk', 'CD Metal', ...), A to Z inside
+each, and an artist's 7"s and CDs follow the genre of their LPs.
+    - 7": every vinyl disc is 7" (an LP with a bonus 7" stays with the LPs)
+    - CD: a CD or CD-R with no vinyl (an LP with a bonus CD stays with the LPs)
+Anything else with no vinyl (a download-only release, a cassette) stays in the LP
+sections and is marked in the media column.
 
 Output (discogs_shelf_plan.xlsx):
     - "Shelf Plan": every record in shelf order, with section and position
@@ -75,28 +79,64 @@ UNSORTED = "Unsorted"
 SECTION_ORDER = {name: i for i, (name, _, _) in enumerate(SECTIONS)}
 SECTION_ORDER[UNSORTED] = len(SECTIONS)
 
-# 7" singles: same genre sections, shelved as their own area after every LP section
-SEVEN_PREFIX = '7" '
-for _name, _i in list(SECTION_ORDER.items()):
-    SECTION_ORDER[SEVEN_PREFIX + _name] = _i + len(SECTIONS) + 1
+# Shelf areas, in shelf order. Each repeats the genre sections under its prefix,
+# so 7"s and CDs sit after every LP section: 'Metal' ... '7" Metal' ... 'CD Metal'.
+SEVEN, CD = '7"', "CD"
+AREA_PREFIX = {SEVEN: '7" ', CD: "CD "}
+_BASE_ORDER = dict(SECTION_ORDER)
+for _k, _prefix in enumerate(AREA_PREFIX.values(), 1):
+    for _name, _i in _BASE_ORDER.items():
+        SECTION_ORDER[_prefix + _name] = _i + _k * len(_BASE_ORDER)
 
 FILLS = ["FFF2CC", "DDEBF7", "E2EFDA", "FCE4D6", "EDE2F6", "D9E1F2", "FFF9E5", "E7F4F4",
          "F8E1E7", "EDEDED", "FFFFFF"]
 
+CD_MEDIA = {"cd", "cdr", "sacd", "hybrid", "minimax cd", "cdv", "shm-cd", "blu-spec cd"}
+
 
 def base_section(name):
-    """'7" Metal' -> 'Metal'; LP section names are returned unchanged."""
-    return name[len(SEVEN_PREFIX):] if name.startswith(SEVEN_PREFIX) else name
+    """'7" Metal' or 'CD Metal' -> 'Metal'; LP section names are returned unchanged."""
+    for prefix in AREA_PREFIX.values():
+        if name.startswith(prefix) and name[len(prefix):] in _BASE_ORDER:
+            return name[len(prefix):]
+    return name
 
 
-_VINYL = re.compile(r"Vinyl\s*\[([^\]]*)\]")
+def parse_formats(formats):
+    """'Vinyl [LP, Album], CD [Album]' -> [('Vinyl', ['LP', 'Album']), ('CD', ['Album'])].
+    Splits on commas outside the brackets, as discogs_export.py writes the formats column."""
+    out, depth, start, s = [], 0, 0, str(formats or "")
+    for i, ch in enumerate(s + ","):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(depth - 1, 0)
+        elif ch == "," and depth == 0:
+            part = s[start:i].strip()
+            start = i + 1
+            if part:
+                name, _, rest = part.partition("[")
+                descs = [d.strip() for d in rest.rstrip("]").split(",") if d.strip()]
+                out.append((name.strip(), descs))
+    return out
+
+
+def media_of(formats):
+    """What the record physically is: '7"', 'CD', 'LP' (any other vinyl) or 'other'.
+    Vinyl wins over CD, so an LP with a bonus CD or 7" counts as 'LP'."""
+    parts = parse_formats(formats)
+    vinyl_sizes = [d for name, descs in parts if name.casefold() == "vinyl" for d in descs]
+    if any(name.casefold() == "vinyl" for name, _ in parts):
+        if '7"' in vinyl_sizes and not any(s in vinyl_sizes for s in ("LP", '12"', '10"')):
+            return SEVEN
+        return "LP"
+    if any(name.casefold() in CD_MEDIA for name, _ in parts):
+        return CD
+    return "other"
 
 
 def is_seven_inch(formats):
-    """True when the record's vinyl is only 7" discs. 'Vinyl [7", 45 RPM]' is a 7";
-    'Vinyl [LP], Vinyl [7"]' (LP with a bonus single) and CDs are not."""
-    sizes = [d.strip() for group in _VINYL.findall(str(formats or "")) for d in group.split(",")]
-    return '7"' in sizes and not any(s in sizes for s in ("LP", '12"', '10"'))
+    return media_of(formats) == SEVEN
 
 
 def split_tags(value):
@@ -138,11 +178,10 @@ def load_overrides(path):
             artist, section = (row.get("artist") or "").strip(), (row.get("section") or "").strip()
             if not artist or not section:
                 continue
-            # Overrides name the genre section; the artist's 7"s follow to its 7" area
-            if section not in SECTION_ORDER or section.startswith(SEVEN_PREFIX):
-                base_names = [n for n in SECTION_ORDER if not n.startswith(SEVEN_PREFIX)]
+            # Overrides name the genre section; the artist's 7"s and CDs follow it
+            if section not in _BASE_ORDER:
                 sys.exit(f"shelf_overrides.csv: unknown section '{section}' for {artist}. "
-                         f"Use one of: {', '.join(base_names)}")
+                         f"Use one of: {', '.join(_BASE_ORDER)}")
             out[artist.casefold()] = section
     return out
 
@@ -156,7 +195,7 @@ def read_collection(path):
     return [dict(zip(headers, r)) for r in rows[1:] if any(v is not None for v in r)]
 
 
-def build_plan(records, overrides, articles, split_7=True):
+def build_plan(records, overrides, articles, split_7=True, split_cd=True):
     artist_votes = defaultdict(Counter)
     for r in records:
         r["_artist"] = clean_artist(r)
@@ -184,9 +223,9 @@ def build_plan(records, overrides, articles, split_7=True):
             r["_section"] = overrides.get("various", r["_hits"][0])
         else:
             r["_section"] = artist_section[r["_artist"].casefold()]
-        r["_size"] = '7"' if is_seven_inch(r.get("formats")) else ""
-        if split_7 and r["_size"]:
-            r["_section"] = SEVEN_PREFIX + r["_section"]
+        r["_media"] = media_of(r.get("formats"))
+        if (r["_media"] == SEVEN and split_7) or (r["_media"] == CD and split_cd):
+            r["_section"] = AREA_PREFIX[r["_media"]] + r["_section"]
         # Compilations go at the end of each section
         r["_sort"] = ("~" if r["_various"] else "") + sort_name(r["_artist"], articles)
         r["_borderline"] = (
@@ -210,7 +249,7 @@ def build_plan(records, overrides, articles, split_7=True):
             "artist": r["_artist"],
             "title": r.get("title"),
             "year": r.get("year"),
-            "size": r["_size"],
+            "media": r["_media"],
             "formats": r.get("formats"),
             "labels": r.get("labels"),
             "genres": r.get("genres"),
@@ -238,7 +277,7 @@ def write_sheet(ws, rows, fill_by=None):
     if fill_by:
         col = headers.index(fill_by)
         for row in ws.iter_rows(min_row=2):
-            # A 7" section shares its genre's colour
+            # 7" and CD sections share their genre's colour
             order = SECTION_ORDER.get(base_section(str(row[col].value)), len(FILLS) - 1)
             colour = FILLS[order % len(FILLS)]
             for cell in row:
@@ -258,8 +297,12 @@ def main():
                    help="LPs per shelf cube, for the space estimate (a Kallax cube holds ~70-90)")
     p.add_argument("--per-cube-7", type=int, default=150,
                    help='7" singles per shelf cube, for the space estimate (default 150)')
+    p.add_argument("--per-cube-cd", type=int, default=120,
+                   help="CDs in jewel cases per shelf cube, for the space estimate (default 120)")
     p.add_argument("--no-split-7", action="store_true",
                    help='keep 7" singles inside the LP sections instead of their own area')
+    p.add_argument("--no-split-cd", action="store_true",
+                   help="keep CDs inside the LP sections instead of their own area")
     p.add_argument("--articles", default="the",
                    help="Comma list of leading words ignored when sorting (default: the). "
                         "Use 'the,a,an' to file A Perfect Circle under P.")
@@ -268,13 +311,16 @@ def main():
     records = read_collection(args.inp)
     overrides = load_overrides(Path(args.overrides))
     articles = [a.strip().casefold() for a in args.articles.split(",") if a.strip()]
-    plan, review = build_plan(records, overrides, articles, split_7=not args.no_split_7)
+    plan, review = build_plan(records, overrides, articles,
+                              split_7=not args.no_split_7, split_cd=not args.no_split_cd)
 
+    per_cube_by_prefix = {AREA_PREFIX[SEVEN]: args.per_cube_7, AREA_PREFIX[CD]: args.per_cube_cd}
     counts = Counter(r["section"] for r in plan)
     summary = []
     for name in sorted(counts, key=lambda s: SECTION_ORDER[s]):
         n = counts[name]
-        per_cube = args.per_cube_7 if name.startswith(SEVEN_PREFIX) else args.per_cube
+        prefix = name[: len(name) - len(base_section(name))]
+        per_cube = per_cube_by_prefix.get(prefix, args.per_cube)
         summary.append({
             "section": name,
             "records": n,
@@ -295,9 +341,13 @@ def main():
     print(f"{len(plan)} records in {len(counts)} sections -> {args.out}")
     for s in summary:
         print(f"  {s['section']:<35} {s['records']:>5}  ({s['share']})")
-    unsorted = counts.get(UNSORTED, 0) + counts.get(SEVEN_PREFIX + UNSORTED, 0)
+    unsorted = sum(n for s, n in counts.items() if base_section(s) == UNSORTED)
     if unsorted:
         print(f"{unsorted} records had no matching genre or style: see '{UNSORTED}'.")
+    other = [r for r in plan if r["media"] == "other"]
+    for r in other:
+        print(f"Not vinyl or CD, left in {r['section']} (media 'other'): "
+              f"{r['artist']} - {r['title']} [{r['formats']}]")
     if review:
         print(f"{len(review)} artists span more than one section: check the Review tab, "
               f"and move any with shelf_overrides.csv.")

@@ -51,11 +51,18 @@ Lookups are cached in local JSON files, so interrupted runs resume where they st
 python shelf_plan.py                       # writes discogs_shelf_plan.xlsx
 python shelf_plan.py --articles the,a,an   # also file "A Perfect Circle" under P
 python shelf_plan.py --no-split-7          # keep 7" singles inside the LP sections
+python shelf_plan.py --no-split-cd         # keep CDs inside the LP sections
 ```
 
-7" singles get their own area after all the LP sections, grouped by the same genres (`7" Hardcore & Punk`, ...) and A to Z inside each. A record counts as 7" only if it has no LP, 12" or 10" disc, so an LP with a bonus 7" stays with the LPs. `--per-cube-7` (default 150) sets how many singles fit in a cube for the space estimate.
+The shelves run in three areas: LPs, then 7" singles, then CDs. The 7" and CD areas use the same genre sections (`7" Hardcore & Punk`, `CD Metal`, ...), A to Z inside each, and an artist's 7"s and CDs follow the genre of their LPs.
 
-- `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and size (`7"` or blank).
+- **7"**: every vinyl disc is 7". An LP with a bonus 7" stays with the LPs.
+- **CD**: a CD or CD-R with no vinyl. An LP with a bonus CD stays with the LPs.
+- Anything else with no vinyl, such as a download-only release, stays in the LP sections with `other` in the `media` column.
+
+`--per-cube-7` (default 150) and `--per-cube-cd` (default 120) set how many fit in a cube for the space estimate.
+
+- `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and media (`LP`, `7"`, `CD` or `other`).
 - `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80 LPs).
 - `Review` tab: artists whose records point to more than one section.
 
