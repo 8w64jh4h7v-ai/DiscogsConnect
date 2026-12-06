@@ -50,10 +50,13 @@ Lookups are cached in local JSON files, so interrupted runs resume where they st
 ```
 python shelf_plan.py                       # writes discogs_shelf_plan.xlsx
 python shelf_plan.py --articles the,a,an   # also file "A Perfect Circle" under P
+python shelf_plan.py --no-split-7          # keep 7" singles inside the LP sections
 ```
 
-- `Shelf Plan` tab: every record in shelf order, with section, position and the divider letter.
-- `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80).
+7" singles get their own area after all the LP sections, grouped by the same genres (`7" Hardcore & Punk`, ...) and A to Z inside each. A record counts as 7" only if it has no LP, 12" or 10" disc, so an LP with a bonus 7" stays with the LPs. `--per-cube-7` (default 150) sets how many singles fit in a cube for the space estimate.
+
+- `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and size (`7"` or blank).
+- `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80 LPs).
 - `Review` tab: artists whose records point to more than one section.
 
 Each artist stays in one section (the one most of their records point to). To move one, add it to `shelf_overrides.csv` (`artist,section`). Edit `SECTIONS` at the top of the script to change the sections or their order.

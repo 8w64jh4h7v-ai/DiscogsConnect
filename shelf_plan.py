@@ -9,6 +9,11 @@ Usage:
     python shelf_plan.py                                  # reads discogs_collection.xlsx
     python shelf_plan.py --in my.xlsx --out my_plan.xlsx
     python shelf_plan.py --per-cube 80                    # LPs per shelf cube, for the size estimate
+    python shelf_plan.py --no-split-7                     # keep 7" singles with the LPs
+
+7" records get their own area after all the LP sections, grouped by the same genres
+('7" Hardcore & Punk', ...), A to Z inside each. A record counts as 7" only when it has
+no LP, 12" or 10" disc: an LP with a bonus 7" stays with the LPs.
 
 Output (discogs_shelf_plan.xlsx):
     - "Shelf Plan": every record in shelf order, with section and position
@@ -70,8 +75,28 @@ UNSORTED = "Unsorted"
 SECTION_ORDER = {name: i for i, (name, _, _) in enumerate(SECTIONS)}
 SECTION_ORDER[UNSORTED] = len(SECTIONS)
 
+# 7" singles: same genre sections, shelved as their own area after every LP section
+SEVEN_PREFIX = '7" '
+for _name, _i in list(SECTION_ORDER.items()):
+    SECTION_ORDER[SEVEN_PREFIX + _name] = _i + len(SECTIONS) + 1
+
 FILLS = ["FFF2CC", "DDEBF7", "E2EFDA", "FCE4D6", "EDE2F6", "D9E1F2", "FFF9E5", "E7F4F4",
          "F8E1E7", "EDEDED", "FFFFFF"]
+
+
+def base_section(name):
+    """'7" Metal' -> 'Metal'; LP section names are returned unchanged."""
+    return name[len(SEVEN_PREFIX):] if name.startswith(SEVEN_PREFIX) else name
+
+
+_VINYL = re.compile(r"Vinyl\s*\[([^\]]*)\]")
+
+
+def is_seven_inch(formats):
+    """True when the record's vinyl is only 7" discs. 'Vinyl [7", 45 RPM]' is a 7";
+    'Vinyl [LP], Vinyl [7"]' (LP with a bonus single) and CDs are not."""
+    sizes = [d.strip() for group in _VINYL.findall(str(formats or "")) for d in group.split(",")]
+    return '7"' in sizes and not any(s in sizes for s in ("LP", '12"', '10"'))
 
 
 def split_tags(value):
@@ -113,9 +138,11 @@ def load_overrides(path):
             artist, section = (row.get("artist") or "").strip(), (row.get("section") or "").strip()
             if not artist or not section:
                 continue
-            if section not in SECTION_ORDER:
+            # Overrides name the genre section; the artist's 7"s follow to its 7" area
+            if section not in SECTION_ORDER or section.startswith(SEVEN_PREFIX):
+                base_names = [n for n in SECTION_ORDER if not n.startswith(SEVEN_PREFIX)]
                 sys.exit(f"shelf_overrides.csv: unknown section '{section}' for {artist}. "
-                         f"Use one of: {', '.join(SECTION_ORDER)}")
+                         f"Use one of: {', '.join(base_names)}")
             out[artist.casefold()] = section
     return out
 
@@ -129,7 +156,7 @@ def read_collection(path):
     return [dict(zip(headers, r)) for r in rows[1:] if any(v is not None for v in r)]
 
 
-def build_plan(records, overrides, articles):
+def build_plan(records, overrides, articles, split_7=True):
     artist_votes = defaultdict(Counter)
     for r in records:
         r["_artist"] = clean_artist(r)
@@ -157,10 +184,13 @@ def build_plan(records, overrides, articles):
             r["_section"] = overrides.get("various", r["_hits"][0])
         else:
             r["_section"] = artist_section[r["_artist"].casefold()]
+        r["_size"] = '7"' if is_seven_inch(r.get("formats")) else ""
+        if split_7 and r["_size"]:
+            r["_section"] = SEVEN_PREFIX + r["_section"]
         # Compilations go at the end of each section
         r["_sort"] = ("~" if r["_various"] else "") + sort_name(r["_artist"], articles)
         r["_borderline"] = (
-            "yes" if len(r["_hits"]) > 1 or r["_section"] != r["_hits"][0] else ""
+            "yes" if len(r["_hits"]) > 1 or base_section(r["_section"]) != r["_hits"][0] else ""
         )
 
     records.sort(key=lambda r: (SECTION_ORDER[r["_section"]], r["_sort"],
@@ -180,6 +210,7 @@ def build_plan(records, overrides, articles):
             "artist": r["_artist"],
             "title": r.get("title"),
             "year": r.get("year"),
+            "size": r["_size"],
             "formats": r.get("formats"),
             "labels": r.get("labels"),
             "genres": r.get("genres"),
@@ -207,7 +238,9 @@ def write_sheet(ws, rows, fill_by=None):
     if fill_by:
         col = headers.index(fill_by)
         for row in ws.iter_rows(min_row=2):
-            colour = FILLS[SECTION_ORDER.get(row[col].value, len(FILLS) - 1) % len(FILLS)]
+            # A 7" section shares its genre's colour
+            order = SECTION_ORDER.get(base_section(str(row[col].value)), len(FILLS) - 1)
+            colour = FILLS[order % len(FILLS)]
             for cell in row:
                 cell.fill = PatternFill("solid", fgColor=colour)
     for idx, h in enumerate(headers, 1):
@@ -223,6 +256,10 @@ def main():
     p.add_argument("--overrides", default=str(here / "shelf_overrides.csv"))
     p.add_argument("--per-cube", type=int, default=80,
                    help="LPs per shelf cube, for the space estimate (a Kallax cube holds ~70-90)")
+    p.add_argument("--per-cube-7", type=int, default=150,
+                   help='7" singles per shelf cube, for the space estimate (default 150)')
+    p.add_argument("--no-split-7", action="store_true",
+                   help='keep 7" singles inside the LP sections instead of their own area')
     p.add_argument("--articles", default="the",
                    help="Comma list of leading words ignored when sorting (default: the). "
                         "Use 'the,a,an' to file A Perfect Circle under P.")
@@ -231,18 +268,20 @@ def main():
     records = read_collection(args.inp)
     overrides = load_overrides(Path(args.overrides))
     articles = [a.strip().casefold() for a in args.articles.split(",") if a.strip()]
-    plan, review = build_plan(records, overrides, articles)
+    plan, review = build_plan(records, overrides, articles, split_7=not args.no_split_7)
 
     counts = Counter(r["section"] for r in plan)
     summary = []
     for name in sorted(counts, key=lambda s: SECTION_ORDER[s]):
         n = counts[name]
+        per_cube = args.per_cube_7 if name.startswith(SEVEN_PREFIX) else args.per_cube
         summary.append({
             "section": name,
             "records": n,
             "share": f"{n / len(plan):.0%}",
             "first_shelf_position": next(r["shelf_order"] for r in plan if r["section"] == name),
-            f"cubes_at_{args.per_cube}_per_cube": round(n / args.per_cube, 1),
+            "records_per_cube": per_cube,
+            "cubes_needed": round(n / per_cube, 1),
         })
 
     wb = Workbook()
@@ -255,9 +294,10 @@ def main():
 
     print(f"{len(plan)} records in {len(counts)} sections -> {args.out}")
     for s in summary:
-        print(f"  {s['section']:<32} {s['records']:>5}  ({s['share']})")
-    if counts.get(UNSORTED):
-        print(f"{counts[UNSORTED]} records had no matching genre or style: see '{UNSORTED}'.")
+        print(f"  {s['section']:<35} {s['records']:>5}  ({s['share']})")
+    unsorted = counts.get(UNSORTED, 0) + counts.get(SEVEN_PREFIX + UNSORTED, 0)
+    if unsorted:
+        print(f"{unsorted} records had no matching genre or style: see '{UNSORTED}'.")
     if review:
         print(f"{len(review)} artists span more than one section: check the Review tab, "
               f"and move any with shelf_overrides.csv.")
