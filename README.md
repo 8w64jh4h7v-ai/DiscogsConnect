@@ -52,17 +52,20 @@ python shelf_plan.py                       # writes discogs_shelf_plan.xlsx
 python shelf_plan.py --articles the,a,an   # also file "A Perfect Circle" under P
 python shelf_plan.py --no-split-7          # keep 7" singles inside the LP sections
 python shelf_plan.py --no-split-cd         # keep CDs inside the LP sections
+python shelf_plan.py --no-split-box        # shelve box sets by their discs
 ```
 
-The shelves run in three areas: LPs, then 7" singles, then CDs. The 7" and CD areas use the same genre sections (`7" Hardcore & Punk`, `CD Metal`, ...), A to Z inside each, and an artist's 7"s and CDs follow the genre of their LPs.
+The shelves run in four areas: LPs, then 7" singles, then CDs, then box sets. The 7" and CD areas use the same genre sections (`7" Hardcore & Punk`, `CD Metal`, ...), A to Z inside each, and an artist's 7"s and CDs follow the genre of their LPs.
 
 - **7"**: every vinyl disc is 7". An LP with a bonus 7" stays with the LPs.
 - **CD**: a CD or CD-R with no vinyl. An LP with a bonus CD stays with the LPs.
 - Anything else with no vinyl, such as a download-only release, stays in the LP sections with `other` in the `media` column.
 
-`--per-cube-7` (default 150) and `--per-cube-cd` (default 120) set how many fit in a cube for the space estimate.
+- **Box Sets**: anything with a `Box Set` format goes in one `Box Sets` section at the very end, A to Z by artist, because boxes are taller and deeper than the rest. A box of 7"s only stays in the 7" area, since it is 7"-sized.
 
-- `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and media (`LP`, `7"`, `CD` or `other`).
+`--per-cube-7` (default 150), `--per-cube-cd` (default 120) and `--per-cube-box` (default 10) set how many fit in a cube for the space estimate.
+
+- `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and media (`LP`, `7"`, `CD`, `Box Set` or `other`).
 - `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80 LPs).
 - `Review` tab: artists whose records point to more than one section.
 

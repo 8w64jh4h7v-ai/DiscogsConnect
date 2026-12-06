@@ -19,6 +19,11 @@ each, and an artist's 7"s and CDs follow the genre of their LPs.
 Anything else with no vinyl (a download-only release, a cassette) stays in the LP
 sections and is marked in the media column.
 
+Box sets (a 'Box Set' format on Discogs) go in one 'Box Sets' section at the very end,
+A to Z by artist, because they are taller and deeper than the rest. A box of 7"s only
+stays in the 7" area, since it is 7"-sized. Use --no-split-box to shelve every box by
+its discs instead.
+
 Output (discogs_shelf_plan.xlsx):
     - "Shelf Plan": every record in shelf order, with section and position
     - "Sections":   records per section and shelf space needed
@@ -88,8 +93,14 @@ for _k, _prefix in enumerate(AREA_PREFIX.values(), 1):
     for _name, _i in _BASE_ORDER.items():
         SECTION_ORDER[_prefix + _name] = _i + _k * len(_BASE_ORDER)
 
+# Box sets: one section of their own, after everything else, not split by genre
+BOX = "Box Set"
+BOX_SECTION = "Box Sets"
+SECTION_ORDER[BOX_SECTION] = max(SECTION_ORDER.values()) + 1
+
 FILLS = ["FFF2CC", "DDEBF7", "E2EFDA", "FCE4D6", "EDE2F6", "D9E1F2", "FFF9E5", "E7F4F4",
          "F8E1E7", "EDEDED", "FFFFFF"]
+BOX_FILL = "E4DCCF"
 
 CD_MEDIA = {"cd", "cdr", "sacd", "hybrid", "minimax cd", "cdv", "shm-cd", "blu-spec cd"}
 
@@ -121,8 +132,18 @@ def parse_formats(formats):
     return out
 
 
+def is_box_set(formats):
+    return any(name.casefold() == "box set" for name, _ in parse_formats(formats))
+
+
 def media_of(formats):
-    """What the record physically is: '7"', 'CD', 'LP' (any other vinyl) or 'other'.
+    """What the record physically is: 'Box Set', '7"', 'CD', 'LP' (any other vinyl) or
+    'other'. A box set counts as 'Box Set' whatever is inside."""
+    return BOX if is_box_set(formats) else disc_media(formats)
+
+
+def disc_media(formats):
+    """The discs alone: '7"', 'CD', 'LP' (any other vinyl) or 'other', ignoring any box.
     Vinyl wins over CD, so an LP with a bonus CD or 7" counts as 'LP'."""
     parts = parse_formats(formats)
     vinyl_sizes = [d for name, descs in parts if name.casefold() == "vinyl" for d in descs]
@@ -136,7 +157,7 @@ def media_of(formats):
 
 
 def is_seven_inch(formats):
-    return media_of(formats) == SEVEN
+    return disc_media(formats) == SEVEN
 
 
 def split_tags(value):
@@ -195,7 +216,7 @@ def read_collection(path):
     return [dict(zip(headers, r)) for r in rows[1:] if any(v is not None for v in r)]
 
 
-def build_plan(records, overrides, articles, split_7=True, split_cd=True):
+def build_plan(records, overrides, articles, split_7=True, split_cd=True, split_box=True):
     artist_votes = defaultdict(Counter)
     for r in records:
         r["_artist"] = clean_artist(r)
@@ -223,14 +244,19 @@ def build_plan(records, overrides, articles, split_7=True, split_cd=True):
             r["_section"] = overrides.get("various", r["_hits"][0])
         else:
             r["_section"] = artist_section[r["_artist"].casefold()]
+        # Borderline is about the genre call, so decide it before the record changes area
+        r["_borderline"] = (
+            "yes" if len(r["_hits"]) > 1 or r["_section"] != r["_hits"][0] else ""
+        )
         r["_media"] = media_of(r.get("formats"))
-        if (r["_media"] == SEVEN and split_7) or (r["_media"] == CD and split_cd):
-            r["_section"] = AREA_PREFIX[r["_media"]] + r["_section"]
+        discs = disc_media(r.get("formats"))
+        # A box of 7"s is 7"-sized, so it stays in the 7" area; other boxes get their own
+        if r["_media"] == BOX and split_box and discs != SEVEN:
+            r["_section"] = BOX_SECTION
+        elif (discs == SEVEN and split_7) or (discs == CD and split_cd):
+            r["_section"] = AREA_PREFIX[discs] + r["_section"]
         # Compilations go at the end of each section
         r["_sort"] = ("~" if r["_various"] else "") + sort_name(r["_artist"], articles)
-        r["_borderline"] = (
-            "yes" if len(r["_hits"]) > 1 or base_section(r["_section"]) != r["_hits"][0] else ""
-        )
 
     records.sort(key=lambda r: (SECTION_ORDER[r["_section"]], r["_sort"],
                                 r.get("year") or 9999, str(r.get("title") or "").casefold()))
@@ -277,9 +303,10 @@ def write_sheet(ws, rows, fill_by=None):
     if fill_by:
         col = headers.index(fill_by)
         for row in ws.iter_rows(min_row=2):
-            # 7" and CD sections share their genre's colour
-            order = SECTION_ORDER.get(base_section(str(row[col].value)), len(FILLS) - 1)
-            colour = FILLS[order % len(FILLS)]
+            # 7" and CD sections share their genre's colour; box sets get their own
+            value = str(row[col].value)
+            order = SECTION_ORDER.get(base_section(value), len(FILLS) - 1)
+            colour = BOX_FILL if value == BOX_SECTION else FILLS[order % len(FILLS)]
             for cell in row:
                 cell.fill = PatternFill("solid", fgColor=colour)
     for idx, h in enumerate(headers, 1):
@@ -299,6 +326,10 @@ def main():
                    help='7" singles per shelf cube, for the space estimate (default 150)')
     p.add_argument("--per-cube-cd", type=int, default=120,
                    help="CDs in jewel cases per shelf cube, for the space estimate (default 120)")
+    p.add_argument("--per-cube-box", type=int, default=10,
+                   help="box sets per shelf cube, for the space estimate (default 10; boxes vary)")
+    p.add_argument("--no-split-box", action="store_true",
+                   help="shelve box sets by their discs instead of in a Box Sets section")
     p.add_argument("--no-split-7", action="store_true",
                    help='keep 7" singles inside the LP sections instead of their own area')
     p.add_argument("--no-split-cd", action="store_true",
@@ -312,7 +343,8 @@ def main():
     overrides = load_overrides(Path(args.overrides))
     articles = [a.strip().casefold() for a in args.articles.split(",") if a.strip()]
     plan, review = build_plan(records, overrides, articles,
-                              split_7=not args.no_split_7, split_cd=not args.no_split_cd)
+                              split_7=not args.no_split_7, split_cd=not args.no_split_cd,
+                              split_box=not args.no_split_box)
 
     per_cube_by_prefix = {AREA_PREFIX[SEVEN]: args.per_cube_7, AREA_PREFIX[CD]: args.per_cube_cd}
     counts = Counter(r["section"] for r in plan)
@@ -320,7 +352,10 @@ def main():
     for name in sorted(counts, key=lambda s: SECTION_ORDER[s]):
         n = counts[name]
         prefix = name[: len(name) - len(base_section(name))]
-        per_cube = per_cube_by_prefix.get(prefix, args.per_cube)
+        if name == BOX_SECTION:
+            per_cube = args.per_cube_box
+        else:
+            per_cube = per_cube_by_prefix.get(prefix, args.per_cube)
         summary.append({
             "section": name,
             "records": n,
