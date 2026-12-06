@@ -55,7 +55,7 @@ python shelf_plan.py --no-split-cd         # keep CDs inside the LP sections
 python shelf_plan.py --no-split-box        # shelve box sets by their discs
 ```
 
-The shelves run in four areas: LPs, then 7" singles, then CDs, then box sets. The 7" and CD areas use the same genre sections (`7" Hardcore & Punk`, `CD Metal`, ...), A to Z inside each, and an artist's 7"s and CDs follow the genre of their LPs.
+The shelves run in four areas: LPs, then 7" singles, then CDs, then box sets. The 7" and CD areas use the same genre sections (`7" Hardcore & Punk`, `CD Rock & Indie`, ...), A to Z inside each, and an artist's 7"s and CDs follow the genre of their LPs.
 
 - **7"**: every vinyl disc is 7". An LP with a bonus 7" stays with the LPs.
 - **CD**: a CD or CD-R with no vinyl. An LP with a bonus CD stays with the LPs.
@@ -68,6 +68,12 @@ The shelves run in four areas: LPs, then 7" singles, then CDs, then box sets. Th
 - `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and media (`LP`, `7"`, `CD`, `Box Set` or `other`).
 - `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80 LPs).
 - `Review` tab: artists whose records point to more than one section.
+
+A record goes to the first section whose Discogs styles it matches, then by genre. Some tags need care:
+- **Emo**: records tagged Emo or Pop Punk go to `Emo & Pop Punk`, unless they are also tagged Hardcore or Post-Hardcore.
+- **Punk**: a plain `Punk` tag counts only when no more specific style matches.
+- **Alternative Rock**: Discogs gives this tag to most indie bands, so it counts as `Rock & Indie`.
+- **Soundtracks**: a Soundtrack or Score style sends a record to Soundtracks, whatever its other styles and genres.
 
 Each artist stays in one section (the one most of their records point to). To move one, add it to `shelf_overrides.csv` (`artist,section`). Edit `SECTIONS` at the top of the script to change the sections or their order.
 

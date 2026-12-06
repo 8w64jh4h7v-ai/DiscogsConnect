@@ -12,7 +12,7 @@ Usage:
     python shelf_plan.py --no-split-7 --no-split-cd       # keep 7"s and CDs with the LPs
 
 The shelves run in three areas: LPs first, then 7" singles, then CDs. The 7" and CD
-areas use the same genre sections ('7" Hardcore & Punk', 'CD Metal', ...), A to Z inside
+areas use the same genre sections ('7" Hardcore & Punk', 'CD Rock & Indie', ...), A to Z inside
 each, and an artist's 7"s and CDs follow the genre of their LPs.
     - 7": every vinyl disc is 7" (an LP with a bonus 7" stays with the LPs)
     - CD: a CD or CD-R with no vinyl (an LP with a bonus CD stays with the LPs)
@@ -30,12 +30,14 @@ Output (discogs_shelf_plan.xlsx):
     - "Review":     artists whose records point to more than one section
 
 To change the sections, edit SECTIONS below: the first section whose styles match a
-record wins, then genres are checked in the same order.
+record wins, then genres are checked in the same order. A broad style in WEAK_STYLES
+('Punk') counts only when no other style matches.
 
 To move an artist, create shelf_overrides.csv next to this script:
     artist,section
-    Deftones,Metal
-    A Perfect Circle,Rock & Indie
+    Kanye West,Hip Hop
+    A Perfect Circle,"Metal, Alternative & Nu-Metal"
+(Quote a section name that contains a comma.)
 An artist always stays in one section, so all their records sit together.
 """
 import argparse
@@ -55,37 +57,46 @@ from openpyxl.utils import get_column_letter
 SECTIONS = [
     ("Hardcore & Punk",
      {"hardcore", "punk", "post-hardcore", "melodic hardcore", "metalcore", "mathcore",
-      "emo", "screamo", "pop punk", "crust", "oi", "street punk", "powerviolence",
-      "youth crew", "d-beat", "skate punk"},
+      "screamo", "crust", "oi", "street punk", "powerviolence", "youth crew", "d-beat",
+      "skate punk"},
      set()),
-    ("Metal",
+    # A record tagged Emo and Hardcore (or Post-Hardcore) stays in Hardcore & Punk
+    ("Emo & Pop Punk", {"emo", "midwest emo", "pop punk", "emo pop"}, set()),
+    # Not "alternative rock": Discogs gives it to most indie bands, so it lives in Rock & Indie
+    ("Metal, Alternative & Nu-Metal",
      {"heavy metal", "thrash", "death metal", "black metal", "doom metal", "sludge metal",
       "speed metal", "power metal", "progressive metal", "groove metal", "grindcore",
-      "deathcore", "post-metal", "stoner rock", "drone", "industrial metal", "nwobhm"},
-     set()),
-    ("Alternative & Nu-Metal",
-     {"nu metal", "alternative metal", "alternative rock", "grunge", "industrial",
-      "funk metal", "rap metal"},
+      "deathcore", "post-metal", "stoner rock", "drone", "industrial metal", "nwobhm",
+      "nu metal", "alternative metal", "grunge", "industrial", "funk metal", "rap metal"},
      set()),
     ("Rock & Indie",
-     {"indie rock", "post-rock", "shoegaze", "prog rock", "psychedelic rock", "hard rock",
-      "classic rock", "garage rock", "art rock", "math rock", "noise", "post-punk",
-      "new wave", "blues rock", "folk rock", "pop rock", "rock & roll", "space rock"},
+     {"indie rock", "alternative rock", "post rock", "shoegaze", "dream pop", "slowcore",
+      "prog rock", "psychedelic rock", "hard rock", "classic rock", "garage rock",
+      "art rock", "math rock", "noise", "noise rock", "post-punk", "new wave",
+      "blues rock", "folk rock", "pop rock", "rock & roll", "space rock"},
      {"rock"}),
     ("Electronic", set(), {"electronic"}),
     ("Hip Hop", set(), {"hip hop"}),
     ("Jazz, Soul & Funk", set(), {"jazz", "funk / soul", "blues"}),
     ("Pop", set(), {"pop"}),
     ("Latin & World", set(), {"latin", "reggae", "folk", "world", "& country"}),
-    ("Soundtracks, Classical & Other", set(),
+    # Scores often carry an Electronic or Rock genre, so the style decides (see FIRST_SECTIONS)
+    ("Soundtracks, Classical & Other",
+     {"soundtrack", "score", "video game music", "anison"},
      {"stage & screen", "classical", "non-music", "children's", "brass & military"}),
 ]
+# Broad styles that decide only when no more specific style matches: Discogs tags many
+# emo and pop punk records "Punk" too, and they should not fall back into Hardcore & Punk
+WEAK_STYLES = {"punk"}
+# Sections whose styles beat every other style: a soundtrack album tagged Soundtrack and
+# Alternative Rock (Lost Highway) belongs with the soundtracks
+FIRST_SECTIONS = ["Soundtracks, Classical & Other"]
 UNSORTED = "Unsorted"
 SECTION_ORDER = {name: i for i, (name, _, _) in enumerate(SECTIONS)}
 SECTION_ORDER[UNSORTED] = len(SECTIONS)
 
 # Shelf areas, in shelf order. Each repeats the genre sections under its prefix,
-# so 7"s and CDs sit after every LP section: 'Metal' ... '7" Metal' ... 'CD Metal'.
+# so 7"s and CDs sit after every LP section: 'Hip Hop' ... '7" Hip Hop' ... 'CD Hip Hop'.
 SEVEN, CD = '7"', "CD"
 AREA_PREFIX = {SEVEN: '7" ', CD: "CD "}
 _BASE_ORDER = dict(SECTION_ORDER)
@@ -98,15 +109,15 @@ BOX = "Box Set"
 BOX_SECTION = "Box Sets"
 SECTION_ORDER[BOX_SECTION] = max(SECTION_ORDER.values()) + 1
 
-FILLS = ["FFF2CC", "DDEBF7", "E2EFDA", "FCE4D6", "EDE2F6", "D9E1F2", "FFF9E5", "E7F4F4",
-         "F8E1E7", "EDEDED", "FFFFFF"]
+FILLS = ["FFF2CC", "F2F0DC", "DDEBF7", "E2EFDA", "FCE4D6", "EDE2F6", "D9E1F2", "FFF9E5", "E7F4F4",
+         "F8E1E7", "FFFFFF"]
 BOX_FILL = "E4DCCF"
 
 CD_MEDIA = {"cd", "cdr", "sacd", "hybrid", "minimax cd", "cdv", "shm-cd", "blu-spec cd"}
 
 
 def base_section(name):
-    """'7" Metal' or 'CD Metal' -> 'Metal'; LP section names are returned unchanged."""
+    """'7" Hip Hop' or 'CD Hip Hop' -> 'Hip Hop'; LP section names are returned unchanged."""
     for prefix in AREA_PREFIX.values():
         if name.startswith(prefix) and name[len(prefix):] in _BASE_ORDER:
             return name[len(prefix):]
@@ -184,8 +195,12 @@ def sort_name(artist, articles):
 
 
 def record_sections(styles, genres):
-    """All sections a record matches, best first."""
-    hits = [name for name, st, _ in SECTIONS if st & set(styles)]
+    """All sections a record matches, best first: specific styles (FIRST_SECTIONS ahead),
+    then weak styles, then genres, each in SECTIONS order."""
+    strong, weak = set(styles) - WEAK_STYLES, set(styles) & WEAK_STYLES
+    hits = [name for name, st, _ in SECTIONS if st & strong]
+    hits.sort(key=lambda name: name not in FIRST_SECTIONS)
+    hits += [name for name, st, _ in SECTIONS if st & weak and name not in hits]
     hits += [name for name, _, gs in SECTIONS if gs & set(genres) and name not in hits]
     return hits or [UNSORTED]
 
