@@ -27,7 +27,8 @@ its discs instead.
 Output (discogs_shelf_plan.xlsx):
     - "Shelf Plan": every record in shelf order, with section and position
     - "Sections":   records per section and shelf space needed
-    - "Review":     artists whose records point to more than one section
+    - "Review":     artists whose records' tags point to more than one section (each
+                    artist is still shelved in one), and artists moved by an override
 
 To change the sections, edit SECTIONS below: the first section whose styles match a
 record wins, then genres are checked in the same order. A broad style in WEAK_STYLES
@@ -251,7 +252,8 @@ def build_plan(records, overrides, articles, split_7=True, split_cd=True, split_
                 "artist": name,
                 "section": chosen,
                 "from": "override" if key in overrides else "most records",
-                "records by section": "; ".join(f"{s}: {n}" for s, n in votes.most_common()),
+                # Where each record's own tags point; all of them are shelved in "section"
+                "tags point to": "; ".join(f"{s}: {n}" for s, n in votes.most_common()),
             })
 
     for r in records:
@@ -399,8 +401,9 @@ def main():
         print(f"Not vinyl or CD, left in {r['section']} (media 'other'): "
               f"{r['artist']} - {r['title']} [{r['formats']}]")
     if review:
-        print(f"{len(review)} artists span more than one section: check the Review tab, "
-              f"and move any with shelf_overrides.csv.")
+        print(f"{len(review)} artists have records tagged for different sections; each artist "
+              f"is still shelved in one. Check the Review tab, and move any with "
+              f"shelf_overrides.csv.")
 
 
 if __name__ == "__main__":

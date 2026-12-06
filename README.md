@@ -67,7 +67,7 @@ The shelves run in four areas: LPs, then 7" singles, then CDs, then box sets. Th
 
 - `Shelf Plan` tab: every record in shelf order, with section, position, the divider letter and media (`LP`, `7"`, `CD`, `Box Set` or `other`).
 - `Sections` tab: records per section and how many shelf cubes each needs (`--per-cube`, default 80 LPs).
-- `Review` tab: artists whose records point to more than one section.
+- `Review` tab: artists whose records' tags point to more than one section, and artists moved by an override. Each artist is still shelved in one section: `tags point to` only shows how the tags split.
 
 A record goes to the first section whose Discogs styles it matches, then by genre. Some tags need care:
 - **Emo**: records tagged Emo or Pop Punk go to `Emo & Pop Punk`, unless they are also tagged Hardcore or Post-Hardcore.
