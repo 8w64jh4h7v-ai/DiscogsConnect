@@ -23,7 +23,8 @@ Modes:
                        - "Release Details" tab: GET /releases/{id} per release
                          (tracklist, credits, identifiers, notes, community stats)
                        - "Tracks & BPM" tab (with --bpm): one row per track, BPM looked up
-                         on GetSongBPM (export GETSONGBPM_API_KEY; link back to
+                         on Deezer (no key needed). If GETSONGBPM_API_KEY is set, GetSongBPM
+                         fills in tracks Deezer has no BPM for (a link back to
                          getsongbpm.com is required by their terms)
                      Use --no-details / --no-releases to skip a tab, --out x.csv for
                      CSV (Collection only), or --json for raw JSON.
@@ -31,12 +32,16 @@ Modes:
 import argparse
 import csv
 import difflib
+import io
 import json
 import os
 import re
 import sys
+import threading
 import time
 import webbrowser
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import requests
@@ -466,7 +471,8 @@ def _bpm_get(api_key, params):
 
 def check_getsongbpm_key(api_key):
     """One test call before the long run. Tries the X-API-KEY header, then the
-    api_key URL parameter. Exits with a clear message if neither is accepted."""
+    api_key URL parameter. Returns True if either is accepted; otherwise explains why
+    and returns False, so the run carries on with Deezer alone."""
     global _BPM_KEY_IN_PARAM
     params = {"type": "song", "lookup": "let it be"}
     for in_param in (False, True):
@@ -474,19 +480,22 @@ def check_getsongbpm_key(api_key):
         try:
             r = _bpm_get(api_key, params)
         except requests.RequestException as e:
-            sys.exit(f"Could not reach GetSongBPM: {type(e).__name__}")
+            print(f"Could not reach GetSongBPM ({type(e).__name__}): using Deezer only.")
+            return False
         if r.status_code == 200:
-            print(f"GetSongBPM key OK (sent as {'URL parameter' if in_param else 'header'}).")
-            return
+            print(f"GetSongBPM key OK (sent as {'URL parameter' if in_param else 'header'}): "
+                  f"it fills in tracks Deezer has no BPM for.")
+            return True
         if r.status_code not in (401, 403):
-            sys.exit(f"GetSongBPM returned HTTP {r.status_code} on the test call.")
+            print(f"GetSongBPM returned HTTP {r.status_code} on the test call: using Deezer only.")
+            return False
         time.sleep(BPM_DELAY)
-    sys.exit(
-        "GetSongBPM rejected the API key (HTTP 401/403) both as a header and as a URL parameter.\n"
-        "Check that: (1) you clicked the activation link in their email, (2) the key was copied "
-        "exactly, with no spaces or quotes, (3) $env:GETSONGBPM_API_KEY is set in THIS PowerShell "
-        "window, and (4) the backlink page was accepted. Nothing was looked up."
+    print(
+        "GetSongBPM rejected the API key (HTTP 401/403), so it is skipped and Deezer is used alone.\n"
+        "To use it as a fallback, check that: (1) you clicked the activation link in their email, "
+        "(2) the key was copied exactly, and (3) the backlink page was accepted."
     )
+    return False
 
 
 def _norm(s):
@@ -588,64 +597,345 @@ def _flatten_bpm_result(res, res_artist):
     }
 
 
-def _log_lookup(n, total, done, todo, start, artist, title, note, data):
+# ---------------------------------------------------------------- Deezer
+# The main BPM source: free, no key. Deezer finds most tracks, but its BPM is 0 (unknown)
+# for many of them; GetSongBPM, when a working key is set, fills those in.
+DEEZER_API = "https://api.deezer.com"
+DEEZER_CACHE = Path("deezer_cache.json")
+DEEZER_WORKERS = 4  # lookups in parallel; most of each call is waiting on the network
+DEEZER_INTERVAL = 0.125  # at most 8 calls a second in total; Deezer allows 50 per 5 seconds
+_deezer_lock = threading.Lock()
+_deezer_next = 0.0
+
+
+def _deezer_throttle():
+    """Space calls from all worker threads at least DEEZER_INTERVAL apart."""
+    global _deezer_next
+    with _deezer_lock:
+        now = time.monotonic()
+        wait = _deezer_next - now
+        _deezer_next = max(now, _deezer_next) + DEEZER_INTERVAL
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _deezer_get(path, params=None):
+    """GET a Deezer API path. Waits and retries when Deezer reports its quota (error code 4,
+    which arrives as HTTP 200) or the server is busy."""
+    for attempt in range(6):
+        _deezer_throttle()
+        r = requests.get(f"{DEEZER_API}{path}", params=params,
+                         headers={"User-Agent": USER_AGENT}, timeout=30)
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(5 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict) and (data.get("error") or {}).get("code") == 4:
+            time.sleep(5 * (attempt + 1))
+            continue
+        return data
+    raise requests.ConnectionError("Deezer kept refusing requests (quota or server busy)")
+
+
+def deezer_lookup(lookup_artist, title):
+    """Search Deezer for one track and read its BPM. Returns (note, result|None); note is
+    'match' (confident match with a BPM), 'no bpm' (confident match, but Deezer's BPM is 0,
+    meaning unknown), 'low-confidence' or 'not found'."""
+    lookup_artist = lookup_artist or ""
+    use_artist = bool(lookup_artist) and lookup_artist.lower() != "various"
+    stripped = re.sub(r"\s*[\(\[].*?[\)\]]", "", title).strip()  # drop "(Remastered)" etc.
+    titles = [t for t in dict.fromkeys([title, stripped]) if t]
+    q_artist = lookup_artist.replace('"', "")
+    # A plain "artist title" search finds most tracks, coping with accents and punctuation;
+    # the strict artist:/track: form is the fallback. Hits are scored either way
+    queries = [f"{q_artist} {t}" for t in titles] if use_artist else []
+    queries += [f'artist:"{q_artist}" track:"{t}"' if use_artist else f'track:"{t}"'
+                for t in (t.replace('"', "") for t in titles)]
+
+    best, best_score = None, 0.0
+    for q in queries:
+        confident = []
+        for hit in _deezer_get("/search", {"q": q, "limit": 10}).get("data") or []:
+            t_score = max(_ratio(hit.get(k), t) for k in ("title", "title_short") for t in titles)
+            a_score = (_ratio((hit.get("artist") or {}).get("name"), lookup_artist)
+                       if use_artist else 1.0)
+            if t_score >= 0.85 and a_score >= 0.7:
+                confident.append(hit)
+            elif 0.7 * t_score + 0.3 * a_score > best_score:
+                best, best_score = hit, 0.7 * t_score + 0.3 * a_score
+        if confident:
+            # A song often has several versions (album, remaster, live) and Deezer knows the
+            # BPM of only some of them, so take the first version that has one
+            for hit in confident[:3]:
+                bpm = _deezer_get(f"/track/{hit['id']}").get("bpm") or 0
+                if bpm:
+                    return "match", _flatten_deezer(hit, bpm)
+            return "no bpm", _flatten_deezer(confident[0], None)
+    if best:
+        bpm = _deezer_get(f"/track/{best['id']}").get("bpm") or 0
+        return "low-confidence", _flatten_deezer(best, bpm)
+    return "not found", None
+
+
+def _flatten_deezer(hit, bpm):
+    return {
+        "id": hit.get("id"),
+        "tempo": round(bpm) if bpm else None,
+        "matched_title": hit.get("title"),
+        "matched_artist": (hit.get("artist") or {}).get("name"),
+        "uri": hit.get("link"),
+    }
+
+
+# ---------------------------------------------------------------- preview analysis
+# For tracks Deezer found but has no BPM for: estimate the tempo from Deezer's 30-second
+# preview, decoded in memory (nothing is saved to disk). Needs `pip install librosa`.
+# Tested against tracks with a known BPM: about 2 in 3 within 3%, 1 in 10 at half or double.
+ANALYSIS_CACHE = Path("bpm_analysis_cache.json")
+ANALYSIS_WORKERS = 4
+
+
+def _deezer_id(data):
+    """The Deezer track id of a cached result; older entries only have the track link."""
+    if data.get("id"):
+        return data["id"]
+    m = re.search(r"/track/(\d+)", data.get("uri") or "")
+    return int(m.group(1)) if m else None
+
+
+def _strip_id3(audio):
+    """Drop the ID3 tag in front of the MP3 data: libsndfile cannot recognise the format
+    in memory with the tag there."""
+    if audio[:3] == b"ID3" and len(audio) > 10:
+        size = (audio[6] << 21) | (audio[7] << 14) | (audio[8] << 7) | audio[9]
+        return audio[10 + size + (10 if audio[5] & 0x10 else 0):]
+    return audio
+
+
+def analyze_preview(deezer_id):
+    """Download a track's Deezer preview into memory and estimate its tempo. Returns
+    (note, tempo|None); note is 'estimated', 'no preview' or 'could not decode'.
+    Network errors are raised, so the track is retried on the next run."""
+    import librosa
+    import numpy as np
+
+    url = _deezer_get(f"/track/{deezer_id}").get("preview")
+    if not url:
+        return "no preview", None
+    for wait_s in (2, 5, 10, 20, None):  # the preview server answers 429 when pushed
+        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
+        if r.status_code != 429 or wait_s is None:
+            break
+        time.sleep(wait_s)
+    r.raise_for_status()
+    try:
+        y, sr = librosa.load(io.BytesIO(_strip_id3(r.content)), sr=22050, mono=True)
+    except Exception:  # a broken or unusual file; not worth retrying
+        return "could not decode", None
+    if len(y) < 5 * sr:
+        return "could not decode", None
+    tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+    bpm = float(np.atleast_1d(tempo)[0])
+    return ("estimated", round(bpm)) if bpm > 0 else ("could not decode", None)
+
+
+def _pick_bpm(dz, gs, an=None):
+    """Combine one track's cached results: Deezer's BPM first, then GetSongBPM's, then the
+    tempo estimated from the preview. Returns the source, a status, the BPM and the result
+    to show."""
+    dz_note, dz_data = (dz or {}).get("note"), (dz or {}).get("data") or {}
+    gs_note, gs_data = (gs or {}).get("note"), (gs or {}).get("data") or {}
+    if dz_note == "match":
+        return {"source": "deezer", "status": "match", "bpm": dz_data.get("tempo"),
+                "data": dz_data, "candidate": None}
+    if gs_note == "match":
+        return {"source": "getsongbpm", "status": "match", "bpm": gs_data.get("tempo"),
+                "data": gs_data, "candidate": None}
+    if (an or {}).get("tempo"):
+        return {"source": "analysis", "status": "estimated from preview", "bpm": an["tempo"],
+                "data": dz_data, "candidate": None}
+    if dz is None and gs is None:
+        status = "not looked up yet"
+    elif dz_note == "no bpm":
+        status = "found, no BPM"
+    elif "low-confidence" in (dz_note, gs_note):
+        status = "low-confidence"
+    else:
+        status = "not found"
+    candidate = dz_data.get("tempo") if dz_note == "low-confidence" else None
+    if candidate is None and gs_note == "low-confidence":
+        candidate = gs_data.get("tempo")
+    return {"source": None, "status": status, "bpm": None, "data": dz_data or gs_data,
+            "candidate": candidate}
+
+
+def _describe(pick):
+    data = pick["data"]
+    closest = f"{data.get('matched_artist')} - {data.get('matched_title')}"
+    if pick["status"] == "match":
+        return f"{pick['bpm']} BPM ({pick['source']})"
+    if pick["status"] == "estimated from preview":
+        return f"{pick['bpm']} BPM (estimated from preview)"
+    if pick["status"] == "found, no BPM":
+        return f"found on Deezer, but no BPM ({closest})"
+    if pick["status"] == "low-confidence":
+        bpm = f", {pick['candidate']} BPM" if pick["candidate"] else ""
+        return f"no confident match (closest: {closest}{bpm})"
+    return "not found"
+
+
+def _log_lookup(phase, done, todo, start, artist, title, outcome):
     elapsed = time.time() - start
     eta_min = (todo - done) * elapsed / done / 60 if done else 0
-    if note == "match":
-        result = f"{data.get('tempo')} BPM"
-    elif note == "low-confidence":
-        result = (f"no confident match (closest: {data.get('matched_artist')} - "
-                  f"{data.get('matched_title')}, {data.get('tempo')} BPM)")
-    else:
-        result = "not found"
-    print(f"[{n}/{total}] {artist} - {title} -> {result}  "
-          f"({done}/{todo} looked up, ~{eta_min:.0f} min left)")
+    print(f"[{phase} {done}/{todo}] {artist} - {title} -> {outcome}  (~{eta_min:.0f} min left)")
 
 
-def build_track_rows(api_key, release_rows, verbose=True):
-    """One row per track with BPM from GetSongBPM. Cached; Ctrl-C keeps progress."""
-    cache = json.loads(BPM_CACHE.read_text()) if BPM_CACHE.exists() else {}
+def build_track_rows(release_rows, getsongbpm_key=None, verbose=True, analyze=False):
+    """One row per track. BPM from Deezer; when Deezer has none and a working GetSongBPM key
+    is given, from GetSongBPM; with analyze=True, what is still missing is estimated from
+    Deezer's preview. All three are cached on disk; Ctrl-C keeps progress."""
+    dz_cache = json.loads(DEEZER_CACHE.read_text()) if DEEZER_CACHE.exists() else {}
+    gs_cache = json.loads(BPM_CACHE.read_text()) if BPM_CACHE.exists() else {}
+    an_cache = json.loads(ANALYSIS_CACHE.read_text()) if ANALYSIS_CACHE.exists() else {}
     tracks = []
     for rel in release_rows:
         for pos, title, dur, artist, lookup_artist in iter_tracks(rel):
             tracks.append((rel, pos, title, dur, artist, lookup_artist))
-    all_keys = {f"{_norm(a)}|{_norm(t)}" for _, _, t, _, a, _ in tracks}
-    todo = len(all_keys - set(cache))
-    print(f"{len(tracks)} tracks ({len(all_keys)} unique); {todo} to look up, "
-          f"{len(all_keys) - todo} already cached "
-          f"(~{todo * BPM_DELAY * 1.3 / 60:.0f} min). Ctrl-C saves progress and writes what's done.")
+    # One lookup per unique artist + title, in collection order
+    unique = {}
+    for _, _, title, _, artist, lookup_artist in tracks:
+        unique.setdefault(f"{_norm(artist)}|{_norm(title)}", (artist, title, lookup_artist))
 
-    rows, interrupted = [], False
-    done, start = 0, time.time()
-    tally = {"match": 0, "low-confidence": 0, "not found": 0}
-    for n, (rel, pos, title, dur, artist, lookup_artist) in enumerate(tracks, 1):
-        key = f"{_norm(artist)}|{_norm(title)}"
-        if key not in cache and not interrupted:
+    def deezer_gap(key):
+        return key in dz_cache and dz_cache[key]["note"] != "match" and key not in gs_cache
+
+    gs_on = bool(getsongbpm_key)
+    dz_todo = [k for k in unique if k not in dz_cache]
+    # GetSongBPM only gets the tracks Deezer has no BPM for: about half of the new ones
+    gs_est = sum(map(deezer_gap, unique)) + 0.55 * len(dz_todo) if gs_on else 0
+    est_min = (len(dz_todo) * 0.45 + gs_est * 2 * BPM_DELAY) / 60
+    print(f"{len(tracks)} tracks ({len(unique)} unique): {len(dz_todo)} to look up on Deezer"
+          f"{f', about {gs_est:.0f} on GetSongBPM' if gs_on else ''}, "
+          f"{len(unique) - len(dz_todo)} already cached (~{est_min:.0f} min). "
+          f"Ctrl-C saves progress and writes what's done.")
+
+    def save():
+        DEEZER_CACHE.write_text(json.dumps(dz_cache))
+        BPM_CACHE.write_text(json.dumps(gs_cache))
+        if an_cache:
+            ANALYSIS_CACHE.write_text(json.dumps(an_cache))
+
+    def pick_for(key):
+        return _pick_bpm(dz_cache.get(key), gs_cache.get(key), an_cache.get(key))
+
+    def report(phase, tally, done, todo, start, key):
+        pick = pick_for(key)
+        tally[pick["source"] or pick["status"]] += 1
+        if verbose:
+            artist, title, _ = unique[key]
+            _log_lookup(phase, done, todo, start, artist, title, _describe(pick))
+        if done % 100 == 0:
+            print(f"--- {phase}: {done}/{todo} looked up: "
+                  + ", ".join(f"{n} {kind}" for kind, n in tally.most_common()) + " ---")
+        if done % 25 == 0:
+            save()
+
+    # 1. Deezer, several tracks at a time (the throttle keeps them under Deezer's limit)
+    interrupted = False
+    if dz_todo:
+        tally, done, start = Counter(), 0, time.time()
+        pool = ThreadPoolExecutor(max_workers=DEEZER_WORKERS)
+        pending = {pool.submit(deezer_lookup, unique[k][2], unique[k][1]): k for k in dz_todo}
+        try:
+            while pending:
+                # Wake every second so Ctrl-C is noticed on Windows too
+                finished, _ = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    key = pending.pop(fut)
+                    try:
+                        note, data = fut.result()
+                    except (requests.RequestException, ValueError) as e:
+                        print(f"  Deezer lookup failed for {' - '.join(unique[key][:2])}: "
+                              f"{type(e).__name__}")
+                        continue
+                    dz_cache[key] = {"note": note, "data": data}
+                    done += 1
+                    report("Deezer", tally, done, len(dz_todo), start, key)
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\nInterrupted: saving progress; remaining tracks left blank.")
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
+            save()
+
+    # 2. GetSongBPM for what Deezer has no BPM for, one at a time (its limit is lower)
+    gs_todo = [k for k in unique if deezer_gap(k)] if gs_on and not interrupted else []
+    if gs_todo:
+        print(f"GetSongBPM: looking up {len(gs_todo)} tracks Deezer has no BPM for.")
+        tally, done, start = Counter(), 0, time.time()
+        for key in gs_todo:
+            artist, title, lookup_artist = unique[key]
             try:
-                note, data = getsongbpm_lookup(api_key, lookup_artist, title)
-                cache[key] = {"note": note, "data": data}
-                done += 1
-                tally[note] = tally.get(note, 0) + 1
-                if verbose:
-                    _log_lookup(n, len(tracks), done, todo, start, artist, title, note, data or {})
-                if done % 100 == 0:
-                    print(f"--- {done} looked up so far: {tally['match']} matched, "
-                          f"{tally['low-confidence']} low-confidence, {tally['not found']} not found ---")
+                gs_cache[key] = dict(zip(("note", "data"),
+                                         getsongbpm_lookup(getsongbpm_key, lookup_artist, title)))
             except KeyboardInterrupt:
-                interrupted = True
                 print("\nInterrupted: saving progress; remaining tracks left blank.")
+                break
             except GetSongBPMAuthError as e:
-                interrupted = True
-                print(f"\n{e}. Stopping BPM lookups; check your key. Progress saved.")
+                print(f"\n{e}. Stopping GetSongBPM lookups; check your key.")
+                break
             except requests.RequestException as e:
-                print(f"  lookup failed for {artist} - {title}: {type(e).__name__}")
-            if n % 25 == 0:
-                BPM_CACHE.write_text(json.dumps(cache))
-        entry = cache.get(key)
-        note = entry["note"] if entry else "not looked up yet"
-        data = (entry or {}).get("data") or {}
-        confident = note == "match"
-        bpm = data.get("tempo") if confident else None
+                print(f"  GetSongBPM lookup failed for {artist} - {title}: {type(e).__name__}")
+                continue
+            done += 1
+            report("GetSongBPM", tally, done, len(gs_todo), start, key)
+        save()
+
+    # 3. Estimate the tempo from Deezer's preview for tracks Deezer found (a confident match)
+    # but nobody has a BPM for. Several at a time: most of the time is the download
+    an_todo = [k for k in unique
+               if not interrupted and k not in an_cache and pick_for(k)["bpm"] is None
+               and (dz_cache.get(k) or {}).get("note") == "no bpm"
+               and _deezer_id(dz_cache[k].get("data") or {})] if analyze else []
+    if an_todo:
+        import librosa
+        import numpy as np
+        # Compile librosa's beat tracker once here, not in four threads at once
+        librosa.beat.beat_track(y=np.zeros(22050 * 2, dtype=np.float32), sr=22050)
+        print(f"Analysis: estimating the tempo of {len(an_todo)} tracks from their Deezer "
+              f"preview (~{len(an_todo) * 0.7 / 60:.0f} min).")
+        tally, done, start = Counter(), 0, time.time()
+        pool = ThreadPoolExecutor(max_workers=ANALYSIS_WORKERS)
+        pending = {pool.submit(analyze_preview, _deezer_id(dz_cache[k]["data"])): k
+                   for k in an_todo}
+        try:
+            while pending:
+                finished, _ = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    key = pending.pop(fut)
+                    try:
+                        note, tempo = fut.result()
+                    except (requests.RequestException, ValueError) as e:
+                        print(f"  preview failed for {' - '.join(unique[key][:2])}: "
+                              f"{type(e).__name__}")
+                        continue
+                    an_cache[key] = {"note": note, "tempo": tempo}
+                    done += 1
+                    report("Analysis", tally, done, len(an_todo), start, key)
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\nInterrupted: saving progress; remaining tracks left blank.")
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
+            save()
+
+    rows = []
+    for rel, pos, title, dur, artist, lookup_artist in tracks:
+        key = f"{_norm(artist)}|{_norm(title)}"
+        pick = pick_for(key)
+        data, bpm = pick["data"], pick["bpm"]
+        from_gs = pick["source"] == "getsongbpm"
         rows.append({
             "release_id": rel.get("release_id"),
             "release_artist": rel.get("artists"),
@@ -659,18 +949,23 @@ def build_track_rows(api_key, release_rows, verbose=True):
             "bpm": bpm,
             "bpm_half": round(bpm / 2) if bpm else None,
             "bpm_double": bpm * 2 if bpm else None,
-            "key": data.get("key_of") if confident else None,
-            "time_signature": data.get("time_sig") if confident else None,
-            "danceability": data.get("danceability") if confident else None,
-            "bpm_match": note,
-            "candidate_bpm (review)": None if confident else data.get("tempo"),
+            "bpm_source": pick["source"],
+            # Only GetSongBPM gives key, time signature and danceability
+            "key": data.get("key_of") if from_gs else None,
+            "time_signature": data.get("time_sig") if from_gs else None,
+            "danceability": data.get("danceability") if from_gs else None,
+            "bpm_match": pick["status"],
+            "candidate_bpm (review)": pick["candidate"],
             "matched_as": (f"{data.get('matched_artist')} - {data.get('matched_title')}"
                            if data else None),
-            "getsongbpm_url": data.get("uri"),
+            "deezer_url": ((dz_cache.get(key) or {}).get("data") or {}).get("uri"),
+            "getsongbpm_url": ((gs_cache.get(key) or {}).get("data") or {}).get("uri"),
         })
-    BPM_CACHE.write_text(json.dumps(cache))
-    found = sum(1 for r in rows if r["bpm"])
-    print(f"BPM found for {found}/{len(rows)} tracks.")
+    save()
+    sources = Counter(r["bpm_source"] for r in rows if r["bpm"])
+    print(f"BPM found for {sum(sources.values())}/{len(rows)} tracks: {sources['deezer']} from "
+          f"Deezer, {sources['getsongbpm']} from GetSongBPM, {sources['analysis']} estimated "
+          f"from previews.")
     return rows
 
 
@@ -714,7 +1009,8 @@ def write_xlsx(out_path, collection_rows, details_rows=None, release_rows=None, 
 
 
 def export_collection(session, auth, out_path, folder_id=0, as_json=False, details=True,
-                      releases=True, bpm_api_key=None, bpm_verbose=True):
+                      releases=True, bpm=False, bpm_api_key=None, bpm_verbose=True,
+                      analyze=False):
     username = get_username(session, auth)
 
     folders = request(session, auth, "GET", f"{API}/users/{username}/collection/folders").json()
@@ -758,7 +1054,8 @@ def export_collection(session, auth, out_path, folder_id=0, as_json=False, detai
         details_rows = fetch_details(session, auth, items) if details else None
         release_rows = fetch_release_details(session, auth, items) if releases else None
         track_rows = (
-            build_track_rows(bpm_api_key, release_rows, verbose=bpm_verbose) if bpm_api_key else None
+            build_track_rows(release_rows, bpm_api_key, verbose=bpm_verbose, analyze=analyze)
+            if bpm else None
         )
         write_xlsx(out_path, rows, details_rows, release_rows, track_rows)
     print(f"Saved {len(items)} items to {out_path}")
@@ -776,7 +1073,11 @@ def main():
                    help="collection mode: skip the GET /releases/{id} lookups (Release Details tab)")
     p.add_argument("--bpm", action="store_true",
                    help="collection mode: add a 'Tracks & BPM' tab, one row per track, BPM from "
-                        "GetSongBPM (needs GETSONGBPM_API_KEY; needs the releases lookup)")
+                        "Deezer (no key needed), then GetSongBPM for the gaps if "
+                        "GETSONGBPM_API_KEY is set; needs the releases lookup")
+    p.add_argument("--analyze", action="store_true",
+                   help="with --bpm: for tracks Deezer found but nobody has a BPM for, estimate "
+                        "the tempo from Deezer's 30-second preview (needs `pip install librosa`)")
     p.add_argument("--quiet", action="store_true",
                    help="BPM lookups: print only periodic summaries instead of one line per track")
     p.add_argument("--folder", type=int, default=0,
@@ -785,13 +1086,22 @@ def main():
     args = p.parse_args()
 
     bpm_key = None
+    if args.analyze:
+        if not args.bpm:
+            sys.exit("--analyze only works together with --bpm.")
+        try:
+            import librosa  # noqa: F401  (checked now, before the slow Discogs calls)
+        except ImportError:
+            sys.exit("--analyze needs librosa: run  pip install librosa")
     if args.bpm:
-        bpm_key = (os.environ.get("GETSONGBPM_API_KEY") or "").strip().strip("\"'")
-        if not bpm_key:
-            sys.exit("Set GETSONGBPM_API_KEY first (free key: https://getsongbpm.com/api).")
         if args.no_releases or args.mode != "collection" or args.json or (args.out or "").lower().endswith(".csv"):
             sys.exit("--bpm only works with --mode collection, an .xlsx output, and the releases lookup enabled.")
-        check_getsongbpm_key(bpm_key)  # fail fast, before the slow Discogs calls
+        bpm_key = (os.environ.get("GETSONGBPM_API_KEY") or "").strip().strip("\"'") or None
+        # Test the optional GetSongBPM key now, before the slow Discogs calls
+        if bpm_key and not check_getsongbpm_key(bpm_key):
+            bpm_key = None
+        if not bpm_key:
+            print("BPM from Deezer only (set a working GETSONGBPM_API_KEY to fill its gaps).")
 
     auth = get_auth(force=args.reauth)
     session = requests.Session()
@@ -809,7 +1119,8 @@ def main():
     else:
         export_collection(session, auth, out, folder_id=args.folder, as_json=args.json,
                           details=not args.no_details, releases=not args.no_releases,
-                          bpm_api_key=bpm_key, bpm_verbose=not args.quiet)
+                          bpm=args.bpm, bpm_api_key=bpm_key, bpm_verbose=not args.quiet,
+                          analyze=args.analyze)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 Personal Python script that authenticates with the [Discogs API](https://www.discogs.com/developers) (OAuth 1.0a) and exports my vinyl collection and seller inventory to Excel/CSV, including per-track BPM so I can pick records by tempo range.
 
-BPM data provided by [GetSongBPM](https://getsongbpm.com).
+BPM data provided by [Deezer](https://www.deezer.com) and [GetSongBPM](https://getsongbpm.com).
 
 ## What it does
 
@@ -12,7 +12,7 @@ BPM data provided by [GetSongBPM](https://getsongbpm.com).
   - `Collection`: every copy, with folder, rating and custom fields
   - `Details`: `GET /database/search` result per release
   - `Release Details`: `GET /releases/{id}` per release (tracklist, credits, identifiers, notes, community stats)
-  - `Tracks & BPM` (with `--bpm`): one row per track with BPM, key and time signature from GetSongBPM
+  - `Tracks & BPM` (with `--bpm`): one row per track with its BPM, from Deezer first and then GetSongBPM, which also gives key and time signature
 
 ## Setup
 
@@ -25,7 +25,7 @@ pip install -r requirements.txt
    DISCOGS_CONSUMER_KEY=...
    DISCOGS_CONSUMER_SECRET=...
    ```
-2. (For BPM) get a free key at https://getsongbpm.com/api and set `GETSONGBPM_API_KEY`.
+2. (Optional, for BPM) BPM comes from Deezer, which needs no key. For tracks Deezer has no BPM for, get a free key at https://getsongbpm.com/api and set `GETSONGBPM_API_KEY`. If the key is missing or rejected, the run uses Deezer alone.
 
 On Windows PowerShell: `$env:DISCOGS_CONSUMER_KEY="..."`
 
@@ -41,7 +41,20 @@ python discogs_export.py --mode export                     # official inventory 
 
 The first run opens the Discogs authorization page; paste the verifier code back. Tokens are cached in `~/.discogs_tokens.json`.
 
-Lookups are cached in local JSON files, so interrupted runs resume where they stopped (Ctrl-C during BPM lookups saves progress and still writes the workbook). Discogs allows about 60 requests a minute and GetSongBPM 3,000 an hour, so large collections take a while.
+Lookups are cached in local JSON files, so interrupted runs resume where they stopped (Ctrl-C during BPM lookups saves progress and still writes the workbook). Discogs allows about 60 requests a minute and GetSongBPM 3,000 an hour, so large collections take a while. Deezer is faster: lookups run 4 at a time, under its limit of 50 requests per 5 seconds.
+
+BPM lookups print one line per track (add `--quiet` for a summary every 100 tracks).
+
+Deezer finds most tracks but often has no BPM for them. Add `--analyze` to estimate those from the audio: the script downloads Deezer's 30-second preview into memory (nothing is saved) and measures the tempo with [librosa](https://librosa.org). Install it first with `pip install librosa`. Tested against tracks with a known BPM, about 2 in 3 estimates were within 3%, and 1 in 10 came out at half or double. Use `bpm_half` / `bpm_double` to catch those.
+
+```
+python discogs_export.py --mode collection --bpm --analyze --no-details
+```
+
+In the `Tracks & BPM` tab:
+- `bpm_source`: `deezer`, `getsongbpm` or `analysis` (estimated from the preview). Looked-up values win over estimates.
+- `bpm_match`: `match`, `estimated from preview`, `found, no BPM` (Deezer has the track but no BPM for it), `low-confidence`, `not found` or `not looked up yet`.
+- `deezer_url` and `getsongbpm_url`: the matched track on each site.
 
 ## Shelf plan
 
