@@ -36,7 +36,7 @@ record wins, then genres are checked in the same order. A broad style in WEAK_ST
 
 To move an artist, create shelf_overrides.csv next to this script:
     artist,section
-    Kanye West,Hip Hop
+    Kanye West,Hip Hop & R&B
     A Perfect Circle,"Metal, Alternative & Nu-Metal"
 (Quote a section name that contains a comma.)
 An artist always stays in one section, so all their records sit together.
@@ -55,6 +55,7 @@ from openpyxl.utils import get_column_letter
 
 # (section name, Discogs styles that send a record here, Discogs genres used as fallback)
 # Order matters: earlier sections win when a record matches more than one.
+# A section can be listed twice to match some genres later; it is shelved at its first place.
 SECTIONS = [
     ("Hardcore & Punk",
      {"hardcore", "punk", "post-hardcore", "melodic hardcore", "metalcore", "mathcore",
@@ -76,28 +77,30 @@ SECTIONS = [
       "art rock", "math rock", "noise", "noise rock", "post-punk", "new wave",
       "blues rock", "folk rock", "pop rock", "rock & roll", "space rock"},
      {"rock"}),
-    ("Electronic", set(), {"electronic"}),
-    ("Hip Hop", set(), {"hip hop"}),
+    ("Electronic & Pop", set(), {"electronic"}),
+    ("Hip Hop & R&B", set(), {"hip hop"}),
     ("Jazz, Soul & Funk", set(), {"jazz", "funk / soul", "blues"}),
-    ("Pop", set(), {"pop"}),
+    # Checked after soul and hip hop, which Discogs often tags Pop as well
+    ("Electronic & Pop", set(), {"pop"}),
     ("Latin & World", set(), {"latin", "reggae", "folk", "world", "& country"}),
-    # Scores often carry an Electronic or Rock genre, so the style decides (see FIRST_SECTIONS)
-    ("Soundtracks, Classical & Other",
+    ("Classical", set(), {"classical"}),
+    # Scores often carry an Electronic, Rock or Classical genre, so the style decides (see FIRST_SECTIONS)
+    ("Soundtracks & Other",
      {"soundtrack", "score", "video game music", "anison"},
-     {"stage & screen", "classical", "non-music", "children's", "brass & military"}),
+     {"stage & screen", "non-music", "children's", "brass & military"}),
 ]
 # Broad styles that decide only when no more specific style matches: Discogs tags many
 # emo and pop punk records "Punk" too, and they should not fall back into Hardcore & Punk
 WEAK_STYLES = {"punk"}
 # Sections whose styles beat every other style: a soundtrack album tagged Soundtrack and
 # Alternative Rock (Lost Highway) belongs with the soundtracks
-FIRST_SECTIONS = ["Soundtracks, Classical & Other"]
+FIRST_SECTIONS = ["Soundtracks & Other"]
 UNSORTED = "Unsorted"
-SECTION_ORDER = {name: i for i, (name, _, _) in enumerate(SECTIONS)}
-SECTION_ORDER[UNSORTED] = len(SECTIONS)
+SECTION_ORDER = {name: i for i, name in enumerate(dict.fromkeys(name for name, _, _ in SECTIONS))}
+SECTION_ORDER[UNSORTED] = len(SECTION_ORDER)
 
 # Shelf areas, in shelf order. Each repeats the genre sections under its prefix,
-# so 7"s and CDs sit after every LP section: 'Hip Hop' ... '7" Hip Hop' ... 'CD Hip Hop'.
+# so 7"s and CDs sit after every LP section: 'Rock & Indie' ... '7" Rock & Indie' ... 'CD Rock & Indie'.
 SEVEN, CD = '7"', "CD"
 AREA_PREFIX = {SEVEN: '7" ', CD: "CD "}
 _BASE_ORDER = dict(SECTION_ORDER)
@@ -118,7 +121,7 @@ CD_MEDIA = {"cd", "cdr", "sacd", "hybrid", "minimax cd", "cdv", "shm-cd", "blu-s
 
 
 def base_section(name):
-    """'7" Hip Hop' or 'CD Hip Hop' -> 'Hip Hop'; LP section names are returned unchanged."""
+    """'7" Rock & Indie' or 'CD Rock & Indie' -> 'Rock & Indie'; LP section names are returned unchanged."""
     for prefix in AREA_PREFIX.values():
         if name.startswith(prefix) and name[len(prefix):] in _BASE_ORDER:
             return name[len(prefix):]
@@ -203,7 +206,7 @@ def record_sections(styles, genres):
     hits.sort(key=lambda name: name not in FIRST_SECTIONS)
     hits += [name for name, st, _ in SECTIONS if st & weak and name not in hits]
     hits += [name for name, _, gs in SECTIONS if gs & set(genres) and name not in hits]
-    return hits or [UNSORTED]
+    return list(dict.fromkeys(hits)) or [UNSORTED]
 
 
 def load_overrides(path):

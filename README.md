@@ -85,8 +85,9 @@ The shelves run in four areas: LPs, then 7" singles, then CDs, then box sets. Th
 A record goes to the first section whose Discogs styles it matches, then by genre. Some tags need care:
 - **Emo**: records tagged Emo or Pop Punk go to `Emo & Pop Punk`, unless they are also tagged Hardcore or Post-Hardcore.
 - **Punk**: a plain `Punk` tag counts only when no more specific style matches.
+- **Pop**: a `Pop` genre sends a record to `Electronic & Pop` only when no Rock, Hip Hop, Jazz, Soul or Funk genre matches first.
 - **Alternative Rock**: Discogs gives this tag to most indie bands, so it counts as `Rock & Indie`.
-- **Soundtracks**: a Soundtrack or Score style sends a record to Soundtracks, whatever its other styles and genres.
+- **Soundtracks**: a Soundtrack or Score style sends a record to `Soundtracks & Other`, whatever its other styles and genres. `Classical` takes the Classical records without one.
 
 Each artist stays in one section (the one most of their records point to). To move one, add it to `shelf_overrides.csv` (`artist,section`). Edit `SECTIONS` at the top of the script to change the sections or their order.
 
